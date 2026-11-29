@@ -106,7 +106,7 @@ class JWKSRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path != "/auth":
             self.send_error(404)
-            return
+            return  
 
         query = parse_qs(parsed.query, keep_blank_values=True)
         use_expired_key = "expired" in query
@@ -116,12 +116,20 @@ class JWKSRequestHandler(BaseHTTPRequestHandler):
             return
 
         kid, pem, expires_at = stored
+        now = int(datetime.now(timezone.utc).timestamp())
+
+        if use_expired_key:
+            claim_exp = min(expires_at - 1, now - 1)
+        else:
+            claim_exp = expires_at if expires_at > now else now + 3600
+
         token = jwt.encode(
-            {"user": "userABC", "exp": expires_at},
+            {"user": "userABC", "exp": claim_exp},
             pem,
             algorithm="RS256",
             headers={"kid": str(kid)},
         )
+        
         body = token.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
