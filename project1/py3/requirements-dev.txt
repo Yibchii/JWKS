@@ -1,0 +1,2 @@
+# Optional test tooling: python -m coverage run -m unittest -v
+coverage>=7.0

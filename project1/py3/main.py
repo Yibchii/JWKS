@@ -1,124 +1,173 @@
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
-from urllib.parse import urlparse, parse_qs
+from __future__ import annotations
+
 import base64
 import json
+import os
+import sqlite3
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
 import jwt
-import datetime
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
-hostName = "localhost"
-serverPort = 8080
-
-private_key = rsa.generate_private_key(
-    public_exponent=65537,
-    key_size=2048,
-)
-expired_key = rsa.generate_private_key(
-    public_exponent=65537,
-    key_size=2048,
-)
-
-pem = private_key.private_bytes(
-    encoding=serialization.Encoding.PEM,
-    format=serialization.PrivateFormat.TraditionalOpenSSL,
-    encryption_algorithm=serialization.NoEncryption()
-)
-expired_pem = expired_key.private_bytes(
-    encoding=serialization.Encoding.PEM,
-    format=serialization.PrivateFormat.TraditionalOpenSSL,
-    encryption_algorithm=serialization.NoEncryption()
-)
-
-numbers = private_key.private_numbers()
+DB_PATH = Path("totally_not_my_privateKeys.db")
+HOST = os.environ.get("HOST", "0.0.0.0")
+PORT = int(os.environ.get("PORT", "8080"))
 
 
-def int_to_base64(value):
-    """Convert an integer to a Base64URL-encoded string"""
-    value_hex = format(value, 'x')
-    # Ensure even length
-    if len(value_hex) % 2 == 1:
-        value_hex = '0' + value_hex
-    value_bytes = bytes.fromhex(value_hex)
-    encoded = base64.urlsafe_b64encode(value_bytes).rstrip(b'=')
-    return encoded.decode('utf-8')
+class KeyStore:
+    def __init__(self, path: str | Path = DB_PATH) -> None:
+        self.path = str(path)
+
+    def initialize(self) -> None:
+        with sqlite3.connect(self.path) as connection:
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS keys(
+                    kid INTEGER PRIMARY KEY AUTOINCREMENT,
+                    key BLOB NOT NULL,
+                    exp INTEGER NOT NULL
+                )"""
+            )
+            count = connection.execute("SELECT COUNT(*) FROM keys").fetchone()[0]
+            if count == 0:
+                now = int(datetime.now(timezone.utc).timestamp())
+                self._insert_key(connection, now - 1)
+                self._insert_key(connection, now + 3600)
+
+    @staticmethod
+    def _insert_key(connection: sqlite3.Connection, expires_at: int) -> None:
+        private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pem = private_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.TraditionalOpenSSL,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+        connection.execute(
+            "INSERT INTO keys (key, exp) VALUES (?, ?)", (pem, expires_at)
+        )
+
+    def get_key(self, expired: bool = False) -> tuple[int, bytes, int] | None:
+        now = int(datetime.now(timezone.utc).timestamp())
+        comparison = "<=" if expired else ">"
+        order = "ASC" if expired else "DESC"
+        # comparison/order are selected only from constants above; values are bound.
+        query = (
+            f"SELECT kid, key, exp FROM keys WHERE exp {comparison} ? "
+            f"ORDER BY exp {order}, kid LIMIT 1"
+        )
+        with sqlite3.connect(self.path) as connection:
+            row = connection.execute(query, (now,)).fetchone()
+        return (int(row[0]), bytes(row[1]), int(row[2])) if row else None
+
+    def get_valid_keys(self) -> list[tuple[int, bytes, int]]:
+        now = int(datetime.now(timezone.utc).timestamp())
+        with sqlite3.connect(self.path) as connection:
+            rows = connection.execute(
+                "SELECT kid, key, exp FROM keys WHERE exp > ? ORDER BY kid", (now,)
+            ).fetchall()
+        return [(int(kid), bytes(pem), int(exp)) for kid, pem, exp in rows]
 
 
-class MyServer(BaseHTTPRequestHandler):
-    def do_PUT(self):
-        self.send_response(405)
+def int_to_base64(value: int) -> str:
+    length = max(1, (value.bit_length() + 7) // 8)
+    encoded = base64.urlsafe_b64encode(value.to_bytes(length, "big"))
+    return encoded.rstrip(b"=").decode("ascii")
+
+
+def jwk_from_private_key(kid: int, pem: bytes) -> dict[str, str]:
+    private_key = serialization.load_pem_private_key(pem, password=None)
+    public_numbers = private_key.public_key().public_numbers()
+    return {
+        "alg": "RS256",
+        "kty": "RSA",
+        "use": "sig",
+        "kid": str(kid),
+        "n": int_to_base64(public_numbers.n),
+        "e": int_to_base64(public_numbers.e),
+    }
+
+
+class JWKSRequestHandler(BaseHTTPRequestHandler):
+    server: "JWKSHTTPServer"
+
+    def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        return
+        self.wfile.write(body)
 
-    def do_PATCH(self):
-        self.send_response(405)
-        self.end_headers()
-        return
-
-    def do_DELETE(self):
-        self.send_response(405)
-        self.end_headers()
-        return
-
-    def do_HEAD(self):
-        self.send_response(405)
-        self.end_headers()
-        return
-
-    def do_POST(self):
-        parsed_path = urlparse(self.path)
-        params = parse_qs(parsed_path.query)
-        if parsed_path.path == "/auth":
-            headers = {
-                "kid": "goodKID"
-            }
-            token_payload = {
-                "user": "username",
-                "exp": datetime.datetime.utcnow() + datetime.timedelta(hours=1)
-            }
-            if 'expired' in params:
-                headers["kid"] = "expiredKID"
-                token_payload["exp"] = datetime.datetime.utcnow() - datetime.timedelta(hours=1)
-            encoded_jwt = jwt.encode(token_payload, pem, algorithm="RS256", headers=headers)
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(bytes(encoded_jwt, "utf-8"))
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path != "/auth":
+            self.send_error(404)
             return
 
-        self.send_response(405)
-        self.end_headers()
-        return
-
-    def do_GET(self):
-        if self.path == "/.well-known/jwks.json":
-            self.send_response(200)
-            self.send_header("Content-type", "application/json")
-            self.end_headers()
-            keys = {
-                "keys": [
-                    {
-                        "alg": "RS256",
-                        "kty": "RSA",
-                        "use": "sig",
-                        "kid": "goodKID",
-                        "n": int_to_base64(numbers.public_numbers.n),
-                        "e": int_to_base64(numbers.public_numbers.e),
-                    }
-                ]
-            }
-            self.wfile.write(bytes(json.dumps(keys), "utf-8"))
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        use_expired_key = "expired" in query
+        stored = self.server.key_store.get_key(expired=use_expired_key)
+        if stored is None:
+            self._send_json(500, {"error": "No key available for requested expiry"})
             return
 
-        self.send_response(405)
+        kid, pem, expires_at = stored
+        token = jwt.encode(
+            {"user": "userABC", "exp": expires_at},
+            pem,
+            algorithm="RS256",
+            headers={"kid": str(kid)},
+        )
+        body = token.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        return
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path != "/.well-known/jwks.json":
+            self.send_error(404)
+            return
+        keys = [jwk_from_private_key(kid, pem) for kid, pem, _ in self.server.key_store.get_valid_keys()]
+        self._send_json(200, {"keys": keys})
+
+    def do_PUT(self) -> None:
+        self.send_error(405)
+
+    def do_PATCH(self) -> None:
+        self.send_error(405)
+
+    def do_DELETE(self) -> None:
+        self.send_error(405)
+
+    def do_HEAD(self) -> None:
+        self.send_error(405)
+
+
+class JWKSHTTPServer(HTTPServer):
+    def __init__(self, address: tuple[str, int], key_store: KeyStore) -> None:
+        self.key_store = key_store
+        super().__init__(address, JWKSRequestHandler)
+
+
+def main() -> None:
+    store = KeyStore()
+    store.initialize()
+    server = JWKSHTTPServer((HOST, PORT), store)
+    print(f"JWKS server listening on http://{HOST}:{PORT}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
 
 
 if __name__ == "__main__":
-    webServer = HTTPServer((hostName, serverPort), MyServer)
-    try:
-        webServer.serve_forever()
-    except KeyboardInterrupt:
-        pass
-
-    webServer.server_close()
+    main()
