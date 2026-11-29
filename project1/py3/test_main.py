@@ -2,6 +2,7 @@ import json
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from http.client import HTTPConnection
 from pathlib import Path
@@ -146,12 +147,15 @@ class EndpointTests(unittest.TestCase):
                 "verify_exp": False,
             },
         )
-        self.assertLess(claims["exp"], 9999999999)
-
+        self.assertLess(claims["exp"], int(time.time()))
+    
         with self.assertRaises(jwt.ExpiredSignatureError):
             jwt.decode(
                 token,
-                options={"verify_signature": False},
+                options={
+                    "verify_signature": False,
+                    "verify_exp": True,
+                },
             )
 
     def test_unknown_routes_return_not_found(self):
