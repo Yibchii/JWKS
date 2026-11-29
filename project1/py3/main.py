@@ -115,13 +115,13 @@ class JWKSRequestHandler(BaseHTTPRequestHandler):
             self._send_json(500, {"error": "No key available for requested expiry"})
             return
 
-        kid, pem, expires_at = stored
+        kid, pem, _ = stored
         now = int(datetime.now(timezone.utc).timestamp())
 
         if use_expired_key:
-            claim_exp = min(expires_at - 1, now - 1)
+            claim_exp = now - 3600
         else:
-            claim_exp = expires_at if expires_at > now else now + 3600
+            claim_exp = now + 3600
 
         token = jwt.encode(
             {"user": "userABC", "exp": claim_exp},
