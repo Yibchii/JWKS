@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -24,7 +25,7 @@ class KeyStore:
         self.path = str(path)
 
     def initialize(self) -> None:
-        with sqlite3.connect(self.path) as connection:
+        with closing(sqlite3.connect(self.path)) as connection:
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS keys(
                     kid INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -32,6 +33,7 @@ class KeyStore:
                     exp INTEGER NOT NULL
                 )"""
             )
+
             count = connection.execute(
                 "SELECT COUNT(*) FROM keys"
             ).fetchone()[0]
@@ -40,6 +42,8 @@ class KeyStore:
                 now = int(datetime.now(timezone.utc).timestamp())
                 self._insert_key(connection, now - 1)
                 self._insert_key(connection, now + 3600)
+
+            connection.commit()
 
     @staticmethod
     def _insert_key(
@@ -74,7 +78,7 @@ class KeyStore:
             f"ORDER BY exp {order}, kid LIMIT 1"
         )
 
-        with sqlite3.connect(self.path) as connection:
+        with closing(sqlite3.connect(self.path)) as connection:
             row = connection.execute(query, (now,)).fetchone()
 
         if row is None:
@@ -85,7 +89,7 @@ class KeyStore:
     def get_valid_keys(self) -> list[tuple[int, bytes, int]]:
         now = int(datetime.now(timezone.utc).timestamp())
 
-        with sqlite3.connect(self.path) as connection:
+        with closing(sqlite3.connect(self.path)) as connection:
             rows = connection.execute(
                 "SELECT kid, key, exp FROM keys "
                 "WHERE exp > ? ORDER BY kid",
@@ -247,7 +251,7 @@ def main() -> None:
 
     print(
         f"JWKS server listening "
-        f"http://{HOST}:{PORT}"
+        f"on http://{HOST}:{PORT}"
     )
 
     try:

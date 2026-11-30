@@ -4,6 +4,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import closing
 from http.client import HTTPConnection
 from pathlib import Path
 
@@ -23,7 +24,7 @@ class KeyStoreTests(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_initialization_creates_schema_and_both_expiry_types(self):
-        with sqlite3.connect(self.db_path) as connection:
+        with closing(sqlite3.connect(self.db_path)) as connection:
             columns = connection.execute(
                 "PRAGMA table_info(keys)"
             ).fetchall()
@@ -42,7 +43,7 @@ class KeyStoreTests(unittest.TestCase):
     def test_reinitializing_does_not_duplicate_seed_keys(self):
         self.store.initialize()
 
-        with sqlite3.connect(self.db_path) as connection:
+        with closing(sqlite3.connect(self.db_path)) as connection:
             count = connection.execute(
                 "SELECT COUNT(*) FROM keys"
             ).fetchone()[0]
@@ -53,9 +54,7 @@ class KeyStoreTests(unittest.TestCase):
         keys = self.store.get_valid_keys()
 
         self.assertGreaterEqual(len(keys), 1)
-        self.assertTrue(
-            all(exp > 0 for _, _, exp in keys)
-        )
+        self.assertTrue(all(exp > 0 for _, _, exp in keys))
         self.assertTrue(
             all(
                 jwk_from_private_key(kid, pem)["kid"] == str(kid)
@@ -148,7 +147,7 @@ class EndpointTests(unittest.TestCase):
             },
         )
         self.assertLess(claims["exp"], int(time.time()))
-    
+
         with self.assertRaises(jwt.ExpiredSignatureError):
             jwt.decode(
                 token,
